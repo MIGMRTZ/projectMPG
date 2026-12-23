@@ -63,6 +63,7 @@ def get_reading(connection, gps_port, commands):
         "speed_mph": speed.value.to("mph").magnitude,
         "rpm": rpm.value.magnitude,
         "engine_load": load.value.magnitude,
+        "maf_g_s": maf_gps,
         "fuel_rate_gph": fuel_gph
     }
 
