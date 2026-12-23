@@ -1,1 +1,4 @@
-matplotlib>=3.6,<4
+# Hardware collection and optional offline plotting
+obd==0.7.3
+pyserial==3.5
+matplotlib>=3.7,<4

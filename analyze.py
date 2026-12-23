@@ -141,13 +141,25 @@ def format_summary(stats):
             f"(time/speed/fuel: {reasons['time']}/{reasons['speed']}/{reasons['fuel']})")
 
 def main():
-    for filename in sorted(glob.glob("drive_2*.json")):
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("recordings", nargs="*", help="JSON paths (default: drive_2*.json)")
+    args = parser.parse_args()
+    files = args.recordings or sorted(glob.glob("drive_2*.json"))
+    if not files:
+        parser.exit(1, "No recordings found; supply a JSON path.\n")
+    failed = False
+    for filename in files:
         try:
-            with open(filename) as f:
+            with open(filename, encoding="utf-8") as f:
                 drive = json.load(f)
+            if not isinstance(drive, list):
+                raise ValueError("recording must be a list of readings")
             print(f"{filename}: {format_summary(summarize(drive))}")
         except (OSError, ValueError) as exc:
+            failed = True
             print(f"{filename}: could not read recording: {exc}")
+    return int(failed)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

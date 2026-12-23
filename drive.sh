@@ -1,24 +1,42 @@
 #!/usr/bin/env bash
-set -euo pipefail
-# Run beside the logger so drive files are saved in the same place each time.
-cd -- "$(dirname -- "$0")"
-
-# Set GPS_PORT before running this script if Linux assigns the receiver a different port.
-export GPS_PORT="${GPS_PORT:-/dev/ttyACM0}"
-if [[ ! -e "$GPS_PORT" ]]; then
-    echo "GPS receiver not found at $GPS_PORT. Set GPS_PORT to its device path." >&2
-    exit 1
-fi
-
-# Bind a paired adapter, or use an existing serial binding.
-if [[ -n "${OBD_MAC:-}" ]]; then
-    sudo rfcomm release 0 2>/dev/null || true
-    sudo rfcomm bind 0 "$OBD_MAC" 1
-fi
-# The logger sends commands and reads replies through this Bluetooth serial device.
-if [[ ! -r /dev/rfcomm0 || ! -w /dev/rfcomm0 ]]; then
-    echo "A readable, writable /dev/rfcomm0 is required. Check the Bluetooth binding and serial group access." >&2
-    exit 1
-fi
-
-exec python3 log_drive.py
+# Linux hardware launcher. Device setup is explicit; this script never chmods devices.
+set -u
+usage() {
+  echo "Usage: drive.sh --adapter XX:XX:XX:XX:XX:XX [--python PATH] [--output NEW.json]"
+  echo "Pre-bind /dev/rfcomm0 to the adapter and grant only the intended user access."
+}
+die() { echo "drive.sh: $*" >&2; exit 1; }
+adapter=""
+python="${PYTHON:-python3}"
+output=""
+while (($#)); do
+  case "$1" in
+    --adapter|--python|--output)
+      (($# >= 2)) || die "missing value for $1"
+      case "$1" in
+        --adapter) adapter="$2" ;;
+        --python) python="$2" ;;
+        --output) output="$2" ;;
+      esac
+      shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; die "unknown argument: $1" ;;
+  esac
+done
+[[ "$adapter" =~ ^([[:xdigit:]]{2}:){5}[[:xdigit:]]{2}$ ]] || die "provide a valid --adapter Bluetooth address"
+[[ "$OSTYPE" == linux* ]] || die "hardware launcher requires Linux and BlueZ rfcomm"
+command -v rfcomm >/dev/null 2>&1 || die "rfcomm not found; install BlueZ tools"
+command -v "$python" >/dev/null 2>&1 || die "Python interpreter not found: $python"
+"$python" -c 'import sys; assert sys.version_info >= (3, 8); import obd, serial' >/dev/null 2>&1 || die "Python 3.8+ with python-OBD and pyserial is required; see README.md"
+# Confirm the existing binding matches the configured adapter; no implicit sudo.
+binding=$(rfcomm show 0 2>/dev/null) || die "rfcomm0 is not bound; see README.md"
+[[ "${binding,,}" == *"${adapter,,}"* ]] || die "rfcomm0 is not bound to $adapter"
+for device in /dev/rfcomm0 /dev/ttyACM0; do
+  [[ -c "$device" ]] || die "$device is missing or not a character device"
+  [[ -r "$device" && -w "$device" ]] || die "$device is not readable/writable by this user; configure a restricted device group"
+done
+[[ -z "$output" || ! -e "$output" ]] || die "output already exists: $output"
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || die "cannot locate script directory"
+args=()
+[[ -z "$output" ]] || args=(--output "$output")
+exec "$python" "$script_dir/log_drive.py" "${args[@]}"

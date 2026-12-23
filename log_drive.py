@@ -77,11 +77,19 @@ def write_checkpoint(filename, readings):
             except OSError:
                 pass
 # Set up sensors, checkpoint during the drive, and clean up on shutdown.
-def main():
+def main(output=None):
+    filename = output or f"drive_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')}.json"
+    # Refuse to start on an existing recording; checkpoints replace only this new drive.
+    if os.path.lexists(filename):
+        print(f'Refusing to overwrite existing recording: {filename}')
+        return 1
+    parent = os.path.dirname(os.path.abspath(filename))
+    if not os.path.isdir(parent) or not os.access(parent, os.W_OK):
+        print(f'Output directory is missing or not writable: {parent}')
+        return 1
     import obd
     import serial
 
-    filename = f"drive_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')}.json"
     drive_log = []
     saved_count = failed_count = 0
     last_checkpoint = None
@@ -170,4 +178,8 @@ def main():
             print(f"no recording written; {failed_count} readings failed; {len(drive_log)} not saved")
 
 if __name__ == "__main__":
-    main()
+    import argparse
+    parser = argparse.ArgumentParser(description="Record a drive with OBD and GPS.")
+    parser.add_argument("--output", help="new JSON path (default: timestamped filename)")
+    args = parser.parse_args()
+    raise SystemExit(main(args.output))

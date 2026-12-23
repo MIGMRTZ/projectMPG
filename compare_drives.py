@@ -31,17 +31,30 @@ def drive_stats(drive_log):
     return summarize(drive_log)
 
 def main():
-    files = sorted(glob.glob("drive_2*.json"))
+    import argparse
+    import math
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("recordings", nargs="*", help="JSON paths (default: drive_2*.json)")
+    parser.add_argument("--start", type=float, default=0, help="segment start in elapsed seconds")
+    parser.add_argument("--end", type=float, default=600, help="segment end in elapsed seconds")
+    args = parser.parse_args()
+    if not (math.isfinite(args.start) and math.isfinite(args.end) and 0 <= args.start < args.end):
+        parser.error("segment requires finite 0 <= start < end")
+    files = args.recordings or sorted(glob.glob("drive_2*.json"))
     if not files:
-        print("No drive recordings found")
+        parser.exit(1, "No recordings found; supply a JSON path.\n")
+    failed = False
     for filename in files:
         try:
             drive = load_drive(filename)
         except (OSError, ValueError) as exc:
+            failed = True
             print(f"{filename}: could not read recording: {exc}")
             continue
         print(f"{filename} whole drive: {format_summary(drive_stats(drive))}")
-        print(f"{filename} first 10 minutes: {format_summary(drive_stats(segment(drive, 0, 600)))}")
+        selected = segment(drive, args.start, args.end)
+        print(f"{filename} segment {args.start:g}-{args.end:g}s: {format_summary(drive_stats(selected))}")
+    return int(failed)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

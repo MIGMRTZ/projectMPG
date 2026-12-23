@@ -1,20 +1,23 @@
-"""Compare selected elapsed-time segments with the whole recording."""
+"""Compare a selected elapsed-time segment with the whole recording."""
 import argparse
+import math
 from analyze import format_summary, summarize
 from compare_drives import load_drive, segment
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("filename", nargs="?", default="drive_2026-07-31_22-26-09.json")
+    parser.add_argument("filename", help="JSON recording path")
+    parser.add_argument("--start", type=float, default=250, help="segment start in elapsed seconds")
+    parser.add_argument("--end", type=float, default=850, help="segment end in elapsed seconds")
     args = parser.parse_args()
+    if not (math.isfinite(args.start) and math.isfinite(args.end) and 0 <= args.start < args.end):
+        parser.error("segment requires finite 0 <= start < end")
     try:
         drive = load_drive(args.filename)
     except (OSError, ValueError) as exc:
-        print(f"{args.filename}: could not read recording: {exc}")
-        return
-    for label, readings in (("climb 250-850s", segment(drive, 250, 850)),
-                            ("whole drive", drive),
-                            ("traffic 1250-1750s", segment(drive, 1250, 1750))):
+        parser.exit(1, f"{args.filename}: could not read recording: {exc}\n")
+    selected = segment(drive, args.start, args.end)
+    for label, readings in ((f"segment {args.start:g}-{args.end:g}s", selected), ("whole drive", drive)):
         print(f"{label}: {len(readings)} readings; {format_summary(summarize(readings))}")
 
 if __name__ == "__main__":
