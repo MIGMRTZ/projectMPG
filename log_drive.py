@@ -7,9 +7,17 @@ import tempfile
 import time
 from sensor_collection import GPSReader, read_obd
 
-# Estimate gallons per hour from mass air flow in grams per second.
+# Approximate gasoline model: stoichiometric air/fuel mass ratio and density.
+# It is an estimate, not a fuel-flow sensor; actual mixture/density can vary.
+AIR_FUEL_RATIO = 14.7
+GRAMS_PER_POUND = 453.6
+FUEL_POUNDS_PER_GALLON = 6.17
+FUEL_MODEL = {"air_fuel_ratio": AIR_FUEL_RATIO,
+              "grams_per_pound": GRAMS_PER_POUND,
+              "fuel_pounds_per_gallon": FUEL_POUNDS_PER_GALLON}
+
 def fuel_rate_gph(maf_gps):
-    return (maf_gps / 14.7) / 453.6 / 6.17 * 3600
+    return maf_gps / AIR_FUEL_RATIO / GRAMS_PER_POUND / FUEL_POUNDS_PER_GALLON * 3600
 
 def get_reading(connection, gps, commands):
     """Speed and MAF are required; unavailable optional fields are omitted."""
@@ -19,6 +27,8 @@ def get_reading(connection, gps, commands):
     if fields is None:
         return None, issues
     reading = {"timestamp": finished, "sample_started_at": started, **fields}
+    # Keep raw MAF and the assumptions alongside the estimated rate for audit.
+    reading["fuel_model"] = dict(FUEL_MODEL)
     reading["fuel_rate_gph"] = fuel_rate_gph(fields["maf_g_s"])
     try:
         reading.update(gps.snapshot())

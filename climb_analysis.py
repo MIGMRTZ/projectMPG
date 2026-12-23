@@ -1,22 +1,21 @@
+"""Compare selected elapsed-time segments with the whole recording."""
 import argparse
-
-from analyze import SAMPLE, load_drive, print_stats
-from compare_drives import segment
-
+from analyze import format_summary, summarize
+from compare_drives import load_drive, segment
 
 def main():
-    parser = argparse.ArgumentParser(description="Compare one time window to a full drive.")
-    parser.add_argument("file", nargs="?", default=SAMPLE, help="drive JSON file")
-    parser.add_argument("--start", type=float, default=0, help="start in seconds")
-    parser.add_argument("--end", type=float, default=60, help="end in seconds")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("filename", nargs="?", default="drive_2026-07-31_22-26-09.json")
     args = parser.parse_args()
-    if not 0 <= args.start < args.end:
-        parser.error("Use a nonnegative start time and a later end time.")
-    drive = load_drive(args.file)
-    # Use the whole drive as a baseline for the stretch of road the user picked.
-    print_stats("Whole drive", drive)
-    print_stats(f"Seconds {args.start:g} to {args.end:g}", segment(drive, args.start, args.end))
-
+    try:
+        drive = load_drive(args.filename)
+    except (OSError, ValueError) as exc:
+        print(f"{args.filename}: could not read recording: {exc}")
+        return
+    for label, readings in (("climb 250-850s", segment(drive, 250, 850)),
+                            ("whole drive", drive),
+                            ("traffic 1250-1750s", segment(drive, 1250, 1750))):
+        print(f"{label}: {len(readings)} readings; {format_summary(summarize(readings))}")
 
 if __name__ == "__main__":
     main()
