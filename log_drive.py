@@ -1,82 +1,53 @@
-import time
-import json
+"""Record vehicle readings with recoverable checkpoints and independent GPS."""
 from datetime import datetime
+import json
 import os
 import signal
 import tempfile
+import time
+from sensor_collection import GPSReader, read_obd
 
-# Convert NMEA degrees and minutes to signed decimal degrees.
-def nmea_to_degrees(raw, hemisphere):
-    dot = raw.index(".")
-    degrees = float(raw[:dot - 2])
-    minutes = float(raw[dot - 2:])
-    result = degrees + minutes / 60
-    if hemisphere == "S" or hemisphere == "W":
-        result = -result
-    return result
-
-# Add valid RMC position and speed or GGA altitude to the fix.
-def parse_gps_line(line, fix):
-    fields = line.split(",")
-    if "RMC" in line and fields[2] == "A":
-        fix["lat"] = nmea_to_degrees(fields[3], fields[4])
-        fix["lon"] = nmea_to_degrees(fields[5], fields[6])
-        fix["gps_speed_mph"] = float(fields[7]) * 1.15078
-    if "GGA" in line and fields[6] != "0" and fields[9] != "":
-        try:
-            fix["altitude_m"] = float(fields[9])
-        except ValueError:
-            pass
-        
-
-# Read up to ten GPS sentences, preferring a fix with altitude.
-def get_gps_fix(gps_port):
-    fix = {}
-    for attempt in range(10):
-        line = gps_port.readline().decode("ascii", errors = "replace"). strip()
-        parse_gps_line(line, fix)
-        if "lat" in fix and "altitude_m" in fix:
-            return fix
-    if "lat" in fix:
-        return fix
-    return None
-
-# Estimate gallons per hour from mass air flow.
+# Estimate gallons per hour from mass air flow in grams per second.
 def fuel_rate_gph(maf_gps):
     return (maf_gps / 14.7) / 453.6 / 6.17 * 3600
 
-# Query vehicle sensors and combine their values with a GPS fix.
-def get_reading(connection, gps_port, commands):
-    speed = connection.query(commands.SPEED)
-    rpm = connection.query(commands.RPM)
-    load = connection.query(commands.ENGINE_LOAD)
-    maf = connection.query(commands.MAF)
+def get_reading(connection, gps, commands):
+    """Speed and MAF are required; unavailable optional fields are omitted."""
+    started = time.time()
+    fields, issues = read_obd(connection, commands)
+    finished = time.time()
+    if fields is None:
+        return None, issues
+    reading = {"timestamp": finished, "sample_started_at": started, **fields}
+    reading["fuel_rate_gph"] = fuel_rate_gph(fields["maf_g_s"])
+    try:
+        reading.update(gps.snapshot())
+    except Exception as exc:
+        issues.append(f"GPS snapshot: {exc}")
+    return reading, issues
 
-    # Skip a sample if speed or mass air flow is missing.
-    if speed.is_null() or maf.is_null():
-        return None
-
-    # Estimate fuel flow from the mass air flow measurement.
-    maf_gps = maf.value.magnitude
-    fuel_gph = fuel_rate_gph(maf_gps)
-
-    # Package the timestamp and vehicle values into one reading.
-    reading = {
-        "timestamp": time.time(),
-        "speed_mph": speed.value.to("mph").magnitude,
-        "rpm": rpm.value.magnitude,
-        "engine_load": load.value.magnitude,
-        "maf_g_s": maf_gps,
-        "fuel_rate_gph": fuel_gph
-    }
-
-    # Merge a GPS fix when one is available.
-    gps = get_gps_fix(gps_port)
-    if gps is not None:
-        reading.update(gps)
-
-    return reading
-
+def connect_obd(obd_module, should_stop, attempts=3):
+    """Try a bounded number of connections and close unsuccessful handles."""
+    for attempt in range(1, attempts + 1):
+        if should_stop():
+            return None
+        connection = None
+        try:
+            connection = obd_module.OBD("/dev/rfcomm0")
+            if connection.is_connected():
+                return connection
+            print(f"OBD connection attempt {attempt}/{attempts}: not connected")
+        except Exception as exc:
+            print(f"OBD connection attempt {attempt}/{attempts}: {exc}")
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception as exc:
+                print(f"OBD close failed: {exc}")
+        if attempt < attempts and not should_stop():
+            time.sleep(1)
+    print("OBD unavailable after retries; check adapter, bind and ignition")
+    return None
 # Write a complete JSON checkpoint before replacing the previous one.
 def write_checkpoint(filename, readings):
     directory = os.path.dirname(os.path.abspath(filename))
@@ -95,19 +66,20 @@ def write_checkpoint(filename, readings):
                 os.unlink(temp_path)
             except OSError:
                 pass
-# Set up hardware, checkpoint the drive, and clean up on exit.
+# Set up sensors, checkpoint during the drive, and clean up on shutdown.
 def main():
     import obd
     import serial
 
     filename = f"drive_{datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')}.json"
     drive_log = []
-    saved_count = 0
-    failed_count = 0
+    saved_count = failed_count = 0
     last_checkpoint = None
-    connection = None
-    gps_port = None
+    connection = gps = None
+    gps_started = False
     stop_requested = False
+    bad_streak = reconnects = 0
+    last_issues = ()
 
     def request_stop(signum, frame):
         nonlocal stop_requested
@@ -115,29 +87,51 @@ def main():
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     signal.signal(signal.SIGTERM, request_stop)
     try:
-        connection = obd.OBD("/dev/rfcomm0")
-        if not connection.is_connected():
-            print("no truck connection - check adapter, bind, ignition")
+        connection = connect_obd(obd, lambda: stop_requested)
+        if connection is None:
             return
-        gps_port = serial.Serial("/dev/ttyACM0", 9600, timeout=1)
+        gps = GPSReader(serial.Serial)
+        gps.start()
+        gps_started = True
         print("logger started - Ctrl-C to end drive and save")
         while not stop_requested:
-            try:
-                reading = get_reading(connection, gps_port, obd.commands)
-                if reading is None:
-                    failed_count += 1
-                else:
-                    drive_log.append(reading)
-            except Exception as e:
+            reading, issues = get_reading(connection, gps, obd.commands)
+            issue_key = tuple(issues)
+            if issue_key != last_issues:
+                if issues:
+                    print("Sensor issues: " + "; ".join(issues))
+                elif last_issues:
+                    print("Sensor responses recovered")
+                last_issues = issue_key
+            if reading is None:
                 failed_count += 1
-                print(f"skipped a bad reading: {e}")
+                bad_streak += 1
+            else:
+                drive_log.append(reading)
+                bad_streak = reconnects = 0
+
+            # Preserve the part 2 atomic checkpoint before attempting reconnects.
             if len(drive_log) > saved_count and (last_checkpoint is None or time.monotonic() - last_checkpoint >= 10):
                 try:
                     write_checkpoint(filename, drive_log)
                     saved_count = len(drive_log)
                     last_checkpoint = time.monotonic()
-                except Exception as e:
-                    print(f"checkpoint failed; previous checkpoint preserved: {e}")
+                except Exception as exc:
+                    print(f"checkpoint failed; previous checkpoint preserved: {exc}")
+            if bad_streak >= 3 and not stop_requested:
+                if reconnects >= 3:
+                    print("OBD readings still unavailable after retries; ending drive")
+                    break
+                reconnects += 1
+                print(f"Required OBD data missing; reconnecting ({reconnects}/3)")
+                try:
+                    connection.close()
+                except Exception as exc:
+                    print(f"OBD close failed: {exc}")
+                connection = connect_obd(obd, lambda: stop_requested)
+                if connection is None:
+                    break
+                bad_streak = 0
             if not stop_requested:
                 time.sleep(1)
     except KeyboardInterrupt:
@@ -147,19 +141,23 @@ def main():
             try:
                 write_checkpoint(filename, drive_log)
                 saved_count = len(drive_log)
-            except Exception as e:
-                print(f"final checkpoint failed; previous checkpoint preserved: {e}")
-        for resource in (gps_port, connection):
-            if resource is not None:
-                try:
-                    resource.close()
-                except Exception as e:
-                    print(f"could not close connection: {e}")
+            except Exception as exc:
+                print(f"final checkpoint failed; previous checkpoint preserved: {exc}")
+        if gps_started:
+            try:
+                gps.stop()
+            except Exception as exc:
+                print(f"GPS shutdown failed: {exc}")
+        if connection is not None:
+            try:
+                connection.close()
+            except Exception as exc:
+                print(f"OBD close failed: {exc}")
         signal.signal(signal.SIGTERM, previous_sigterm)
         if saved_count:
             print(f"drive complete: {saved_count} readings saved to {os.path.abspath(filename)}; {failed_count} failed; {len(drive_log) - saved_count} not saved")
         else:
             print(f"no recording written; {failed_count} readings failed; {len(drive_log)} not saved")
+
 if __name__ == "__main__":
     main()
-    
