@@ -1,75 +1,130 @@
+"""Offline replay of terrain coaching from a completed recording.
+
+This uses future recorded altitude. It is not live guidance: a live version
+needs an available source of upcoming terrain and separate validation.
+"""
 import argparse
+import json
+from analyze import MAX_GAP_SECONDS, MAX_SPEED_MPH, field, number
 
-from analyze import SAMPLE, load_drive
+LOOKAHEAD_SECONDS = 15.0
+TARGET_TOLERANCE_SECONDS = 3.0
+MIN_SPEED_MPH = 25.0
+START_CHANGE_M = 5.0
+KEEP_CHANGE_M = 3.0
+COAST = "coast - dip ahead"
+CLIMB = "hold speed - climb ahead"
 
-def elevation_trend(drive_log, i, lookahead_seconds=15):
-    if "altitude_m" not in drive_log[i]:
+def elevation_trend(drive_log, i, lookahead_seconds=LOOKAHEAD_SECONDS):
+    """Compare current altitude with a fix 12-15s ahead by default.
+
+    Select the latest valid altitude within the last three seconds of the
+    bounded window. Never bridge an invalid, backward, duplicate or long-gap
+    timestamp. Return None if the current or upcoming terrain is unavailable.
+    """
+    horizon = number(lookahead_seconds, 0)
+    if not isinstance(drive_log, list) or not 0 <= i < len(drive_log) or not horizon:
         return None
-
-    now_time = drive_log[i]["timestamp"]
-    now_alt = drive_log[i]["altitude_m"]
-
-    # During replay we can read farther into the saved drive to see how the road changed.
-    future_alt = None
+    now = field(drive_log[i], "timestamp")
+    altitude = field(drive_log[i], "altitude_m", -500, 10000)
+    if now is None or altitude is None:
+        return None
+    target_start = max(0, horizon - TARGET_TOLERANCE_SECONDS)
+    previous = now
+    future_altitude = None
     for j in range(i + 1, len(drive_log)):
-        elapsed = drive_log[j]["timestamp"] - now_time
-        # Allow a late sample, but do not treat a long GPS gap as a 15-second trend.
-        if elapsed > lookahead_seconds + 2:
+        reading = drive_log[j]
+        t = field(reading, "timestamp")
+        if t is None or t <= previous:
             break
-        if elapsed >= lookahead_seconds and "altitude_m" in drive_log[j]:
-            future_alt = drive_log[j]["altitude_m"]
+        elapsed = t - now
+        if elapsed > horizon:
             break
+        if t - previous > MAX_GAP_SECONDS:
+            break
+        previous = t
+        candidate = field(reading, "altitude_m", -500, 10000)
+        if elapsed >= target_start and candidate is not None:
+            future_altitude = candidate
+    return None if future_altitude is None else future_altitude - altitude
 
-    if future_alt is None:
-        return None
+def choose_advice(speed, trend, current_state):
+    """Return (new state, reason), with hysteresis and direct reversal.
 
-    # A positive change in meters means a climb. A negative change means a dip.
-    return future_alt - now_alt
-
-
-def coaching_decision(drive_log, i, current_state, lookahead_seconds=15):
-    trend = elevation_trend(drive_log, i, lookahead_seconds)
+    Missing terrain or speed and low speed clear advice. From neutral, a
+    change of +/-5 m starts advice. Existing advice persists to +/-3 m,
+    clears inside that band, and reverses directly at the opposite 5 m.
+    """
+    speed = number(speed, 0, MAX_SPEED_MPH)
+    trend = number(trend)
+    if speed is None:
+        return None, "speed unavailable"
+    if speed < MIN_SPEED_MPH:
+        return None, "speed below 25 mph"
     if trend is None:
-        return None
+        return None, "terrain unavailable in lookahead window"
+    if trend <= -START_CHANGE_M:
+        return COAST, "dip"
+    if trend >= START_CHANGE_M:
+        return CLIMB, "climb"
+    if current_state == COAST and trend <= -KEEP_CHANGE_M:
+        return COAST, "dip continues"
+    if current_state == CLIMB and trend >= KEEP_CHANGE_M:
+        return CLIMB, "climb continues"
+    return None, "terrain change below threshold"
 
-    speed = drive_log[i]["speed_mph"]
-    if speed < 25:
-        return None
+def decision_detail(drive_log, i, current_state, lookahead_seconds=LOOKAHEAD_SECONDS):
+    if not isinstance(drive_log, list) or not 0 <= i < len(drive_log):
+        return None, "reading unavailable"
+    speed = field(drive_log[i], "speed_mph", 0, MAX_SPEED_MPH)
+    trend = elevation_trend(drive_log, i, lookahead_seconds)
+    return choose_advice(speed, trend, current_state)
 
-    # A new cue needs a 5-meter change. An active cue can continue at 3 meters
-    # in the same direction so small changes near 5 meters don't switch it off.
-    if current_state == "coast - dip ahead":
-        return "coast - dip ahead" if trend <= -3 else None
-    elif current_state == "hold speed - climb ahead":
-        return "hold speed - climb ahead" if trend >= 3 else None
-    else:
-        if trend <= -5:
-            return "coast - dip ahead"
-        elif trend >= 5:
-            return "hold speed - climb ahead"
+def coaching_decision(drive_log, i, current_state, lookahead_seconds=LOOKAHEAD_SECONDS):
+    """Compatibility helper returning only the new state."""
+    return decision_detail(drive_log, i, current_state, lookahead_seconds)[0]
+
+def replay_transitions(drive_log):
+    """Evaluate every recorded reading and yield every state change."""
+    state = None
+    previous_time = None
+    for i, reading in enumerate(drive_log):
+        now = field(reading, "timestamp")
+        discontinuity = (now is None or
+                         (previous_time is not None and
+                          (now <= previous_time or now - previous_time > MAX_GAP_SECONDS)))
+        if discontinuity:
+            new_state, reason = None, "invalid or discontinuous timestamp"
         else:
-            return None
-
+            new_state, reason = decision_detail(drive_log, i, state)
+        if new_state != state:
+            yield {"index": i, "timestamp": now,
+                   "previous": state, "state": new_state, "reason": reason}
+        state = new_state
+        previous_time = now
 
 def main():
-    parser = argparse.ArgumentParser(description="Replay terrain cues using recorded future altitude.")
-    parser.add_argument("file", nargs="?", default=SAMPLE, help="drive JSON file")
-    drive = load_drive(parser.parse_args().file)
-    if not drive:
-        print("No readings in this drive.")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("filename", nargs="?", default="drive_2026-08-15_15-25-55.json")
+    args = parser.parse_args()
+    try:
+        with open(args.filename) as f:
+            drive = json.load(f)
+        if not isinstance(drive, list):
+            raise ValueError("recording must be a list of readings")
+    except (OSError, ValueError) as exc:
+        print(f"Could not read recording: {exc}")
         return
-
-    start_time = drive[0]["timestamp"]
-    print("=== Offline coach replay ===")
-    last_state = None
-    for i, reading in enumerate(drive):
-        decision = coaching_decision(drive, i, last_state)
-        # Print a cue once when it starts, even if it lasts for several readings.
-        if decision != last_state and decision is not None:
-            elapsed = reading["timestamp"] - start_time
-            print(f"t={elapsed:.0f}s speed={reading['speed_mph']:.0f} mph -> {decision}")
-        last_state = decision
-
+    print("Offline replay only; not live guidance. Initial state: no current advice.")
+    if not drive:
+        print("No readings to replay.")
+        return
+    origin = next((t for r in drive if (t := field(r, "timestamp")) is not None), None)
+    for event in replay_transitions(drive):
+        t = event["timestamp"]
+        elapsed = "time unavailable" if t is None or origin is None else f"{t - origin:.1f}s"
+        state = event["state"] or "no current advice"
+        print(f"reading {event['index']} ({elapsed}): {state} ({event['reason']})")
 
 if __name__ == "__main__":
     main()
