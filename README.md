@@ -25,7 +25,7 @@ python compare_drives.py --start 0 --end 30 simulated_drive.json
 python climb_analysis.py simulated_drive.json --start 0 --end 30
 python coach_test.py simulated_drive.json
 python plot_elevation.py simulated_drive.json --output simulated_plot.png
-python -m unittest -v test_analysis test_sensor_collection test_coaching test_reproducibility
+python -m unittest -v test_analysis test_sensor_collection test_coaching test_reproducibility test_regression
 ```
 
 Simulation and plots refuse to overwrite existing files; choose new names for repeated runs. `analyze.py` and `compare_drives.py` accept one or more recording paths; without paths they search `drive_2*.json`. Segment boundaries are inclusive elapsed seconds from the first valid timestamp. Plot defaults to a recording-specific PNG beside the input and uses the input name in its title. Points do not bridge missing samples. `coach_test.py` is an offline replay, not live driving guidance.
@@ -44,7 +44,9 @@ The launcher checks the address, binding, interpreter, modules, and device acces
 
 - `first_log.py` and `sample.json`: small tutorial readings.
 - `gps_test.py`: hardware GPS diagnostic, not an automated test.
-- `test_analysis.py`, `test_sensor_collection.py`, `test_coaching.py`, `test_reproducibility.py`: automated hardware-free tests.
+- `test_analysis.py`, `test_sensor_collection.py`, `test_coaching.py`, `test_reproducibility.py`, `test_regression.py`: automated hardware-free tests.
 - `analyze.py`, `compare_drives.py`, `climb_analysis.py`, `plot_elevation.py`: offline processing. Use `--help` for paths and options.
 - `sim_drive.py`: deterministic simulator; `coach_test.py`: offline coaching replay (despite its name, not a unittest).
 - `gps_nmea.py` and `sensor_collection.py`: reusable collection helpers.
+
+See [TESTING.md](TESTING.md) for regression coverage and pending hardware validation.
